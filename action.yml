@@ -1,0 +1,194 @@
+name: 'Staxly plan check'
+description: 'Check a Terraform plan for known security problems (checked against CIS) before it is applied. One step instead of three.'
+author: 'Staxly'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  working-directory:
+    description: 'Directory the Terraform plan lives in. Relative paths below are relative to it.'
+    required: false
+    default: '.'
+  plan-json:
+    description: 'Path to a plan already written with `terraform show -json`. Use this or plan-file.'
+    required: false
+    default: ''
+  plan-file:
+    description: 'Path to a binary plan written with `terraform plan -out`. The action runs `terraform show -json` on it, so Terraform must already be on the runner (for example with hashicorp/setup-terraform). Used only when plan-json is empty.'
+    required: false
+    default: ''
+  fail-on:
+    description: 'Fail the job when a finding at this severity or above is present: critical, high, medium, low or info.'
+    required: false
+    default: 'high'
+  scanner:
+    description: 'Also run a breadth scanner for resource types Staxly has no policy for: none or trivy.'
+    required: false
+    default: 'none'
+  plan-checks:
+    description: 'Staxly live checks on the plan: warn (shown, never fail the job), block (fail at or above fail-on) or off.'
+    required: false
+    default: 'warn'
+  all-controls:
+    description: 'Evaluate every compiled policy, not only enforced controls: true or false.'
+    required: false
+    default: 'false'
+  format:
+    description: 'Report format: github (annotations on the pull request), text or json.'
+    required: false
+    default: 'github'
+  api-key:
+    description: 'Optional Staxly API key, passed from a repository secret. When set the verdict (never the plan) is sent to Staxly as evidence and your organisation switched-off checks are honoured. When empty the run is fully offline.'
+    required: false
+    default: ''
+  api-url:
+    description: 'Optional Staxly API address, only with api-key. Empty uses the CLI default.'
+    required: false
+    default: ''
+  environment-id:
+    description: 'Optional Staxly environment to attach the evidence to. Only with api-key.'
+    required: false
+    default: ''
+  cli-package:
+    description: 'The npm package spec to install. Pinned on purpose: a gate whose behaviour changes without a release of ours makes a record unreproducible. Change it only to move to a newer release.'
+    required: false
+    default: 'staxly-cli@0.1.2'
+  node-version:
+    description: 'Node.js version to install (the CLI needs 20 or newer).'
+    required: false
+    default: '22'
+  upload-evidence:
+    description: 'Upload the evidence file as a workflow artifact, also when the check fails: true or false.'
+    required: false
+    default: 'true'
+  evidence-artifact-name:
+    description: 'Name of the uploaded evidence artifact.'
+    required: false
+    default: 'staxly-plan-check-evidence'
+
+outputs:
+  result:
+    description: 'passed, failed (findings at or above fail-on) or error (the check could not run).'
+    value: ${{ steps.check.outputs.result }}
+  exit-code:
+    description: 'The CLI exit code: 0 passed, 1 failed, 2 could not run.'
+    value: ${{ steps.check.outputs.exit-code }}
+  evidence-path:
+    description: 'Where the evidence JSON was written on the runner.'
+    value: ${{ steps.check.outputs.evidence-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Install the Staxly CLI
+      shell: bash
+      env:
+        CLI_PACKAGE: ${{ inputs.cli-package }}
+      run: npm install --global --no-audit --no-fund "$CLI_PACKAGE"
+
+    - name: Check the plan
+      id: check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        IN_PLAN_JSON: ${{ inputs.plan-json }}
+        IN_PLAN_FILE: ${{ inputs.plan-file }}
+        IN_FAIL_ON: ${{ inputs.fail-on }}
+        IN_SCANNER: ${{ inputs.scanner }}
+        IN_PLAN_CHECKS: ${{ inputs.plan-checks }}
+        IN_ALL_CONTROLS: ${{ inputs.all-controls }}
+        IN_FORMAT: ${{ inputs.format }}
+        IN_ENV_ID: ${{ inputs.environment-id }}
+        STAXLY_API_KEY: ${{ inputs.api-key }}
+        STAXLY_API_URL: ${{ inputs.api-url }}
+      run: |
+        set -uo pipefail
+        out_dir="${RUNNER_TEMP}/staxly-plan-check"
+        mkdir -p "$out_dir"
+        evidence="${out_dir}/evidence.json"
+        report="${out_dir}/report.txt"
+        echo "evidence-path=${evidence}" >> "$GITHUB_OUTPUT"
+
+        # An unset variable must not reach the CLI as an empty key: offline is the default.
+        [ -z "${STAXLY_API_KEY}" ] && unset STAXLY_API_KEY
+        [ -z "${STAXLY_API_URL}" ] && unset STAXLY_API_URL
+
+        finish() { # exit-code
+          echo "exit-code=$1" >> "$GITHUB_OUTPUT"
+          case "$1" in 0) r=passed;; 1) r=failed;; *) r=error;; esac
+          echo "result=${r}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Staxly plan check: ${r}"
+            echo
+            if [ -s "$report" ] && [ "$IN_FORMAT" = "text" ]; then
+              echo '```'; cat "$report"; echo '```'
+            elif [ "$r" = passed ]; then
+              echo "No finding at or above ${IN_FAIL_ON}."
+            elif [ "$r" = failed ]; then
+              echo "Findings at or above ${IN_FAIL_ON} were found. They are annotated on the pull request and listed in the job log."
+            else
+              echo "The plan could not be checked. This is not a pass. See the job log."
+            fi
+            if [ -z "${STAXLY_API_KEY:-}" ]; then
+              echo
+              echo "Run offline: nothing was sent to Staxly."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        }
+
+        plan="$IN_PLAN_JSON"
+        if [ -z "$plan" ]; then
+          if [ -z "$IN_PLAN_FILE" ]; then
+            echo "::error title=Staxly plan check::Give either plan-json or plan-file."
+            finish 2
+          fi
+          plan="${out_dir}/plan.json"
+          if ! terraform show -json "$IN_PLAN_FILE" > "$plan"; then
+            echo "::error title=Staxly plan check::terraform show -json failed on ${IN_PLAN_FILE}. Is Terraform installed on this runner?"
+            finish 2
+          fi
+        fi
+
+        args=(ci --plan "$plan" --fail-on "$IN_FAIL_ON" --format "$IN_FORMAT" \
+              --scanner "$IN_SCANNER" --plan-checks "$IN_PLAN_CHECKS" --evidence-out "$evidence")
+        [ "$IN_ALL_CONTROLS" = "true" ] && args+=(--all-controls)
+        if [ -n "${STAXLY_API_KEY:-}" ]; then
+          args+=(--report)
+          [ -n "$IN_ENV_ID" ] && args+=(--environment-id "$IN_ENV_ID")
+        fi
+
+        # GitHub runs `shell: bash` with -e -o pipefail: a finding (exit 1) would end the step here before
+        # `finish` records the result. Read the exit code with errexit off, then restore it.
+        set +e
+        staxly "${args[@]}" 2>&1 | tee "$report"
+        code=${PIPESTATUS[0]}
+        set -e
+        finish "$code"
+
+    - name: Upload the evidence
+      if: ${{ always() && inputs.upload-evidence == 'true' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.evidence-artifact-name }}
+        path: ${{ steps.check.outputs.evidence-path }}
+        if-no-files-found: ignore
+
+    - name: Fail the job when the check failed or could not run
+      if: ${{ always() }}
+      shell: bash
+      env:
+        RESULT: ${{ steps.check.outputs.result }}
+        CODE: ${{ steps.check.outputs.exit-code }}
+      run: |
+        case "${RESULT}" in
+          passed) exit 0 ;;
+          failed) echo "Staxly plan check failed (exit ${CODE})."; exit 1 ;;
+          *) echo "Staxly plan check could not run (exit ${CODE:-unknown}). A check that could not run is not a pass."; exit 2 ;;
+        esac
